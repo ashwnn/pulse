@@ -1,6 +1,6 @@
 # pulse
 
-Check your coding subscription quotas from the terminal. Pulse shows usage, reset times, observed burn rates, and estimated runway for Claude, Codex, and OpenCode Go.
+Check your coding subscription quotas from the terminal. Pulse shows usage, reset times, observed burn rates, and estimated runway for Claude, Codex, OpenCode Go, and Grok Build.
 
 ## Install
 
@@ -15,7 +15,7 @@ pulse --help
 
 ```sh
 pulse                     # all available providers
-pulse claude              # one provider
+pulse grok                # one provider
 pulse codex --json        # machine-readable output
 pulse --alert --threshold 90
 ```
@@ -31,6 +31,7 @@ Pulse sends credentials only to the respective provider's HTTPS usage endpoint a
 - Claude: `CLAUDE_CODE_OAUTH_TOKEN`, or `$CLAUDE_CONFIG_DIR/.credentials.json` (default `~/.claude/.credentials.json`).
 - Codex: `PULSE_CODEX_TOKEN`, or `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`).
 - OpenCode Go: `PULSE_OPENCODE_TOKEN`, a Console OAuth access token. Other OpenCode providers are not currently supported.
+- Grok Build: `PULSE_GROK_TOKEN`, or the xAI OAuth entry in `$GROK_HOME/auth.json` (default `~/.grok/auth.json`). Pulse reads the shared credit usage percentage from the Grok Build billing endpoint. It does not infer a quota from per-product usage or API keys.
 
 Claude installations using a system keychain require the environment variable. If a token expires, sign in again through the relevant client. Subscription endpoints and their response formats may change. API-key billing is not represented by these subscription windows.
 
@@ -38,7 +39,7 @@ Pulse stores quota snapshots and a SHA-256 credential fingerprint in `${XDG_CACH
 
 ## Harness alerts
 
-Install the binary first. Each integration adds quota alerts to the agent's context when a window reaches 80%; the agent can then tell you. These are not desktop notifications. Checks fail open and run only when the harness invokes the hook.
+Install the binary first. Each integration adds a quota warning to the model's context when a window reaches 80%. The model can account for remaining quota as it works. These are not desktop notifications, and a warning does not guarantee that the agent will mention it to you. Checks fail open and run only when the harness invokes the hook.
 
 ### Claude Code
 

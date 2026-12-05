@@ -47,6 +47,23 @@ fn credential(provider: &str) -> Result<String, String> {
             "/tokens/access_token",
         ),
         "opencode" => ("PULSE_OPENCODE_TOKEN", PathBuf::new(), ""),
+        "grok" => {
+            return env::var("PULSE_GROK_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let path = env::var_os("GROK_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home().join(".grok"))
+                        .join("auth.json");
+                    let data = file_json(path)?;
+                    grok_token(&data)
+                })
+                .ok_or_else(|| {
+                    "missing Grok credentials (sign in with Grok Build or set PULSE_GROK_TOKEN)"
+                        .into()
+                });
+        }
         _ => return Err("unknown provider".into()),
     };
     env::var(var)
@@ -55,16 +72,36 @@ fn credential(provider: &str) -> Result<String, String> {
         .or_else(|| file_json(path).and_then(|v| v.pointer(pointer)?.as_str().map(str::to_owned)))
         .ok_or_else(|| format!("missing credentials (set {var})"))
 }
+fn grok_token(data: &Value) -> Option<String> {
+    // Accept only the official issuer; don't send unrelated stored credentials.
+    data.as_object()?.iter().find_map(|(key, entry)| {
+        let official = entry["oidc_issuer"].as_str() == Some("https://auth.x.ai")
+            || key.starts_with("https://auth.x.ai::");
+        if !official {
+            return None;
+        }
+        if let Some(expires) = reset(&entry["expires_at"]) {
+            if expires <= Utc::now().timestamp() {
+                return None;
+            }
+        }
+        entry["key"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    })
+}
 fn endpoint(p: &str) -> &'static str {
     match p {
         "claude" => "https://api.anthropic.com/api/oauth/usage",
         "codex" => "https://chatgpt.com/backend-api/wham/usage",
+        "grok" => "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
         _ => "https://opencode.ai/zen/go/v1/usage",
     }
 }
 fn fetch(p: &str, token: &str) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "could not initialize HTTP client".to_string())?;
@@ -75,6 +112,8 @@ fn fetch(p: &str, token: &str) -> Result<Value, String> {
         .header("user-agent", "pulse-quota/0.1");
     if p == "claude" {
         req = req.header("anthropic-beta", "oauth-2025-04-20");
+    } else if p == "grok" {
+        req = req.header("x-grok-client-mode", "cli");
     }
     let res = req.send().map_err(|_| "request failed".to_string())?;
     if !res.status().is_success() {
@@ -90,6 +129,29 @@ fn reset(v: &Value) -> Option<i64> {
     })
 }
 fn parse(p: &str, v: &Value) -> Vec<Window> {
+    if p == "grok" {
+        let config = &v["config"];
+        let used = config["creditUsagePercent"].as_f64();
+        return used
+            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+            .map(|used| {
+                let period = &config["currentPeriod"];
+                let name = match period["type"].as_str() {
+                    Some("USAGE_PERIOD_TYPE_WEEKLY") => "weekly",
+                    Some("USAGE_PERIOD_TYPE_MONTHLY") => "monthly",
+                    _ => "credits",
+                };
+                vec![Window {
+                    provider: p.into(),
+                    name: name.into(),
+                    used,
+                    reset: reset(&period["end"]).or_else(|| reset(&config["billingPeriodEnd"])),
+                    rate_per_hour: None,
+                    runway_hours: None,
+                }]
+            })
+            .unwrap_or_default();
+    }
     let keys: &[(&str, &str, &str, &str)] = match p {
         "claude" => &[
             ("five_hour", "5h", "utilization", "resets_at"),
@@ -214,7 +276,7 @@ fn snapshot(p: &str, token: &str, cached: bool) -> Result<Vec<Window>, String> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|x| x == "--help" || x == "-h") {
-        println!("pulse [claude|codex|opencode|all] [--json] [--alert] [--threshold 80]\n\nShows subscription quota, observed burn rate, and estimated runway.\n--alert prints only windows at or above the threshold and fails open.");
+        println!("pulse [claude|codex|opencode|grok|all] [--json] [--alert] [--threshold 80]\n\nShows subscription quota, observed burn rate, and estimated runway.\n--alert prints only windows at or above the threshold and fails open.");
         return;
     }
     if args.iter().any(|x| x == "--version" || x == "-V") {
@@ -228,7 +290,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "claude" | "codex" | "opencode" | "all" => provider = &args[i],
+            "claude" | "codex" | "opencode" | "grok" | "all" => provider = &args[i],
             "--alert" => alert = true,
             "--json" => json_out = true,
             "--threshold" => {
@@ -250,7 +312,7 @@ fn main() {
         i += 1;
     }
     let providers: Vec<&str> = if provider == "all" {
-        vec!["claude", "codex", "opencode"]
+        vec!["claude", "codex", "opencode", "grok"]
     } else {
         vec![provider]
     };
@@ -269,6 +331,9 @@ fn main() {
     if alert {
         windows.retain(|w| w.used >= threshold);
         errors.clear();
+    }
+    if alert && !json_out && !windows.is_empty() {
+        println!("Pulse quota warning: usage is approaching a limit. Account for the remaining quota when planning work.");
     }
     if json_out {
         println!("{}", json!({"windows":windows,"errors":errors}));
@@ -329,6 +394,28 @@ mod tests {
             parse("opencode", &json!({"usage":{"weekly":{"percent":90}}}))[0].used,
             90.0
         );
+    }
+    #[test]
+    fn parses_grok_shared_usage_without_guessing() {
+        let reading = json!({"config":{"creditUsagePercent":42.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-12-12T00:00:00Z"},"productUsage":[{"product":"GrokBuild","usagePercent":90.0}]}});
+        let windows = parse("grok", &reading);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].name, "weekly");
+        assert_eq!(windows[0].used, 42.5);
+        assert!(windows[0].reset.is_some());
+        assert!(parse(
+            "grok",
+            &json!({"config":{"productUsage":[{"product":"GrokBuild","usagePercent":90.0}]}})
+        )
+        .is_empty());
+        assert!(parse("grok", &json!({"config":{"creditUsagePercent":101}})).is_empty());
+    }
+    #[test]
+    fn selects_only_official_unexpired_grok_credentials() {
+        let auth = json!({"unrelated":{"oidc_issuer":"https://example.com","key":"wrong"},"https://auth.x.ai::client":{"key":"correct","expires_at":"2099-01-01T00:00:00Z"}});
+        assert_eq!(grok_token(&auth).as_deref(), Some("correct"));
+        assert!(grok_token(&json!({"https://auth.x.ai::client":{"key":"expired","expires_at":"2020-01-01T00:00:00Z"}})).is_none());
+        assert!(grok_token(&json!({"other":{"key":"unrelated"}})).is_none());
     }
     #[test]
     fn rate_requires_same_window_and_time() {
