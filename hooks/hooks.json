@@ -1,0 +1,5 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "pulse --alert", "timeout": 30}]}]
+  }
+}
