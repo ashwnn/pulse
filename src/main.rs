@@ -2,7 +2,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Window {
@@ -46,7 +52,28 @@ fn credential(provider: &str) -> Result<String, String> {
                 .join("auth.json"),
             "/tokens/access_token",
         ),
-        "opencode" => ("PULSE_OPENCODE_TOKEN", PathBuf::new(), ""),
+        "opencode" => {
+            return env::var("PULSE_OPENCODE_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    env::var("OPENCODE_API_KEY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    let path = env::var_os("XDG_DATA_HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| home().join(".local/share"))
+                        .join("opencode/auth.json");
+                    opencode_token(&file_json(path)?)
+                })
+                .ok_or_else(|| {
+                    "missing OpenCode credentials (connect OpenCode Go or set PULSE_OPENCODE_TOKEN)"
+                        .into()
+                });
+        }
+        "devin" => return devin_credentials().map(|(key, _)| key),
         "grok" => {
             return env::var("PULSE_GROK_TOKEN")
                 .ok()
@@ -72,6 +99,50 @@ fn credential(provider: &str) -> Result<String, String> {
         .or_else(|| file_json(path).and_then(|v| v.pointer(pointer)?.as_str().map(str::to_owned)))
         .ok_or_else(|| format!("missing credentials (set {var})"))
 }
+fn opencode_token(data: &Value) -> Option<String> {
+    ["opencode-go", "opencode"].iter().find_map(|name| {
+        let entry = &data[*name];
+        let key = match entry["type"].as_str()? {
+            "api" => entry["key"].as_str(),
+            "oauth" => entry["access"].as_str(),
+            _ => None,
+        }?;
+        (!key.trim().is_empty()).then(|| key.to_owned())
+    })
+}
+
+fn devin_credentials() -> Result<(String, String), String> {
+    let path = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/share"))
+        .join("devin/credentials.toml");
+    let data = fs::read_to_string(path)
+        .map_err(|_| "missing Devin CLI credentials; run devin auth login".to_string())?;
+    let data: toml::Value = toml::from_str(&data).map_err(|_| "invalid Devin credentials.toml")?;
+    let key = data
+        .get("windsurf_api_key")
+        .and_then(toml::Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or("missing Devin API key in credentials.toml")?
+        .to_owned();
+    let server = data
+        .get("api_server_url")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("https://server.codeium.com")
+        .to_owned();
+    let url = reqwest::Url::parse(&server).map_err(|_| "invalid Devin API server")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("invalid Devin HTTPS API server".into());
+    }
+    Ok((key, server.trim_end_matches('/').to_string()))
+}
+
 fn grok_token(data: &Value) -> Option<String> {
     // Accept only the official issuer; don't send unrelated stored credentials.
     data.as_object()?.iter().find_map(|(key, entry)| {
@@ -105,6 +176,19 @@ fn fetch(p: &str, token: &str) -> Result<Value, String> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "could not initialize HTTP client".to_string())?;
+    if p == "devin" {
+        let (_, server) = devin_credentials()?;
+        let key = token;
+        let version = "3000.11.205";
+        let res = client.post(format!("{server}/exa.seat_management_pb.SeatManagementService/GetUserStatus"))
+            .header("Connect-Protocol-Version", "1")
+            .json(&json!({"metadata":{"apiKey":key,"ideName":"devin","ideVersion":version,"extensionVersion":version,"locale":"en"}}))
+            .send().map_err(|_| "request failed".to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("HTTP {}", res.status().as_u16()));
+        }
+        return res.json().map_err(|_| "invalid provider response".into());
+    }
     let mut req = client
         .get(endpoint(p))
         .bearer_auth(token)
@@ -113,7 +197,28 @@ fn fetch(p: &str, token: &str) -> Result<Value, String> {
     if p == "claude" {
         req = req.header("anthropic-beta", "oauth-2025-04-20");
     } else if p == "grok" {
-        req = req.header("x-grok-client-mode", "cli");
+        req = req
+            .header("x-grok-client-mode", "cli")
+            .header("X-XAI-Token-Auth", "xai-grok-cli");
+        let path = env::var_os("GROK_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".grok"))
+            .join("auth.json");
+        if let Some(data) = file_json(path) {
+            if let Some(user_id) = data.as_object().and_then(|entries| {
+                entries.iter().find_map(|(name, entry)| {
+                    let official = entry["oidc_issuer"].as_str() == Some("https://auth.x.ai")
+                        || name.starts_with("https://auth.x.ai::");
+                    if official && entry["key"].as_str() == Some(token) {
+                        entry["user_id"].as_str()
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                req = req.header("x-userid", user_id);
+            }
+        }
     }
     let res = req.send().map_err(|_| "request failed".to_string())?;
     if !res.status().is_success() {
@@ -123,12 +228,91 @@ fn fetch(p: &str, token: &str) -> Result<Value, String> {
         .map_err(|_| "invalid provider response".to_string())
 }
 fn reset(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| {
-        v.as_str()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp()))
-    })
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .or_else(|| {
+            v.as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp()))
+        })
 }
 fn parse(p: &str, v: &Value) -> Vec<Window> {
+    if p == "devin" {
+        let status = &v["userStatus"]["planStatus"];
+        return [
+            (
+                "daily",
+                "dailyQuotaRemainingPercent",
+                "dailyQuotaResetAtUnix",
+            ),
+            (
+                "weekly",
+                "weeklyQuotaRemainingPercent",
+                "weeklyQuotaResetAtUnix",
+            ),
+        ]
+        .iter()
+        .filter_map(|(name, pct, at)| {
+            let reset_at = reset(&status[*at]);
+            let remaining = status[*pct].as_f64().or_else(|| {
+                if status[*pct].is_null() && reset_at.is_some() {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            })?;
+            if !remaining.is_finite() || !(0.0..=100.0).contains(&remaining) {
+                return None;
+            }
+            Some(Window {
+                provider: p.into(),
+                name: (*name).into(),
+                used: 100.0 - remaining,
+                reset: reset_at,
+                rate_per_hour: None,
+                runway_hours: None,
+            })
+        })
+        .collect();
+    }
+    if p == "antigravity" {
+        return v
+            .pointer("/command/data/groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|group| {
+                let name = group["name"]
+                    .as_str()
+                    .or_else(|| group["display_name"].as_str())
+                    .or_else(|| group["displayName"].as_str())
+                    .unwrap_or("models")
+                    .to_owned();
+                group["buckets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |bucket| {
+                        let fraction = bucket["remaining_fraction"]
+                            .as_f64()
+                            .or_else(|| bucket["remainingFraction"].as_f64())?;
+                        if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+                            return None;
+                        }
+                        let window = bucket["window"].as_str()?;
+                        Some(Window {
+                            provider: p.into(),
+                            name: format!("{name} {window}"),
+                            used: (1.0 - fraction) * 100.0,
+                            reset: reset(&bucket["reset_time"])
+                                .or_else(|| reset(&bucket["resetTime"]))
+                                .filter(|r| *r > 0),
+                            rate_per_hour: None,
+                            runway_hours: None,
+                        })
+                    })
+            })
+            .collect();
+    }
     if p == "grok" {
         let config = &v["config"];
         let used = config["creditUsagePercent"].as_f64();
@@ -219,9 +403,54 @@ fn calc_rate(now: i64, old: &Snapshot, current: &mut [Window]) {
         }
     }
 }
+fn antigravity() -> Result<Vec<Window>, String> {
+    let mut child = Command::new("agy")
+        .args(["--print", "/usage", "--output-format", "json"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Antigravity CLI not found; install agy and sign in".to_string())?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(15) => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Antigravity CLI timed out or failed".into());
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|_| "Antigravity CLI failed")?;
+    if !output.status.success() {
+        return Err("Antigravity CLI failed; check agy sign-in".into());
+    }
+    let value: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "invalid Antigravity CLI response")?;
+    let windows = parse("antigravity", &value);
+    if windows.is_empty() {
+        return Err("no quota windows in Antigravity CLI response".into());
+    }
+    Ok(windows)
+}
 fn snapshot(p: &str, token: &str, cached: bool) -> Result<Vec<Window>, String> {
     let now = Utc::now().timestamp();
-    let identity = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let identity = if p == "devin" {
+        let (_, server) = devin_credentials()?;
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{server}\0{token}").as_bytes())
+        )
+    } else {
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    };
     let path = cache_path(p);
     let previous: Option<Snapshot> = fs::read(&path)
         .ok()
@@ -276,7 +505,7 @@ fn snapshot(p: &str, token: &str, cached: bool) -> Result<Vec<Window>, String> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|x| x == "--help" || x == "-h") {
-        println!("pulse [claude|codex|opencode|grok|all] [--json] [--alert] [--threshold 80]\n\nShows subscription quota, observed burn rate, and estimated runway.\n--alert prints only windows at or above the threshold and fails open.");
+        println!("pulse [claude|codex|opencode|grok|antigravity|devin|all] [--json] [--alert] [--threshold 80]\n\nShows subscription quota, observed burn rate, and estimated runway.\n--alert prints only windows at or above the threshold and fails open.");
         return;
     }
     if args.iter().any(|x| x == "--version" || x == "-V") {
@@ -290,7 +519,9 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "claude" | "codex" | "opencode" | "grok" | "all" => provider = &args[i],
+            "claude" | "codex" | "opencode" | "grok" | "antigravity" | "devin" | "all" => {
+                provider = &args[i]
+            }
             "--alert" => alert = true,
             "--json" => json_out = true,
             "--threshold" => {
@@ -312,7 +543,14 @@ fn main() {
         i += 1;
     }
     let providers: Vec<&str> = if provider == "all" {
-        vec!["claude", "codex", "opencode", "grok"]
+        vec![
+            "claude",
+            "codex",
+            "opencode",
+            "grok",
+            "antigravity",
+            "devin",
+        ]
     } else {
         vec![provider]
     };
@@ -320,7 +558,11 @@ fn main() {
     let mut errors = Vec::new();
     let mut succeeded = 0;
     for p in providers {
-        match credential(p).and_then(|t| snapshot(p, &t, alert)) {
+        match if p == "antigravity" {
+            antigravity()
+        } else {
+            credential(p).and_then(|t| snapshot(p, &t, alert))
+        } {
             Ok(mut ws) => {
                 succeeded += 1;
                 windows.append(&mut ws);
@@ -372,6 +614,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opencode_finds_saved_keys() {
+        assert_eq!(opencode_token(&json!({"opencode-go":{"type":"api","key":"go"},"opencode":{"type":"api","key":"zen"}})).as_deref(), Some("go"));
+        assert_eq!(
+            opencode_token(&json!({"opencode":{"type":"oauth","access":"token"}})).as_deref(),
+            Some("token")
+        );
+        assert!(opencode_token(&json!({"other":{"type":"api","key":"wrong"}})).is_none());
+    }
+    #[test]
+    fn parses_devin_quota_and_omitted_zero() {
+        let data = json!({"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":40,"dailyQuotaResetAtUnix":"1900000000","weeklyQuotaResetAtUnix":"1900000100"}}});
+        let w = parse("devin", &data);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].used, 60.0);
+        assert_eq!(w[1].used, 100.0);
+        assert_eq!(w[0].reset, Some(1900000000));
+        assert!(parse("devin", &json!({"userStatus":{"planStatus":{}}})).is_empty());
+    }
+    #[test]
+    fn parses_antigravity_groups() {
+        let data = json!({"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.25,"reset_time":"2026-12-12T00:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}]}]}}});
+        let w = parse("antigravity", &data);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].name, "Gemini Models 5h");
+        assert_eq!(w[0].used, 75.0);
+        assert_eq!(w[1].reset, None);
+    }
     #[test]
     fn parses_all_providers() {
         assert_eq!(

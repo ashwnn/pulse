@@ -1,6 +1,6 @@
 # pulse
 
-Check your coding subscription quotas from the terminal. Pulse shows usage, reset times, observed burn rates, and estimated runway for Claude, Codex, OpenCode Go, and Grok Build.
+Check your coding subscription quotas from the terminal. Pulse shows usage, reset times, observed burn rates, and estimated runway for Claude, Codex, OpenCode Go, Grok Build, Google Antigravity CLI, and Devin CLI.
 
 ## Install
 
@@ -26,14 +26,17 @@ Burn is the change in quota used, in percentage points per hour, between two rea
 
 ## Credentials
 
-Pulse sends credentials only to the respective provider's HTTPS usage endpoint and does not refresh or modify them. It reads:
+Pulse reads the following credentials and does not refresh or modify them. Antigravity authentication is handled by the `agy` CLI:
 
 - Claude: `CLAUDE_CODE_OAUTH_TOKEN`, or `$CLAUDE_CONFIG_DIR/.credentials.json` (default `~/.claude/.credentials.json`).
 - Codex: `PULSE_CODEX_TOKEN`, or `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`).
-- OpenCode Go: `PULSE_OPENCODE_TOKEN`, a Console OAuth access token. Other OpenCode providers are not currently supported.
+- OpenCode Go: `PULSE_OPENCODE_TOKEN`, `OPENCODE_API_KEY`, or the `opencode-go` (then `opencode`) entry in `${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json`. Use a key for a workspace with a Go subscription. Other OpenCode providers are not currently supported.
 - Grok Build: `PULSE_GROK_TOKEN`, or the xAI OAuth entry in `$GROK_HOME/auth.json` (default `~/.grok/auth.json`). Pulse reads the shared credit usage percentage from the Grok Build billing endpoint. It does not infer a quota from per-product usage or API keys.
 
-Claude installations using a system keychain require the environment variable. If a token expires, sign in again through the relevant client. Subscription endpoints and their response formats may change. API-key billing is not represented by these subscription windows.
+- Antigravity: install and sign into the `agy` CLI. Pulse runs `agy --print /usage --output-format json` with automatic updates disabled. The CLI account may differ from the IDE account, and a signed-out CLI may open a login prompt. Pulse does not cache Antigravity readings or calculate their burn rate because the response does not identify the account.
+- Devin CLI: `${XDG_DATA_HOME:-~/.local/share}/devin/credentials.toml`, created by Devin login. Pulse sends the stored key to the HTTPS API server specified in that file, or `server.codeium.com` if omitted. It reads daily and weekly account quota, not per-model free-tier limits.
+
+Claude installations using a system keychain require the environment variable. If a token expires, sign in again through the relevant client. The Devin and Grok billing endpoints and the Antigravity CLI JSON format are not stable public interfaces and may change. API-key billing is not represented by these subscription windows.
 
 Pulse stores quota snapshots and a SHA-256 credential fingerprint in `${XDG_CACHE_HOME:-~/.cache}/pulse`. The cache contains no token. Alert checks reuse a snapshot for up to two minutes, unless its reset has passed. Normal CLI checks fetch a fresh reading. Delete the cache directory to clear history.
 
