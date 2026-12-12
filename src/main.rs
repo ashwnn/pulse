@@ -1,8 +1,9 @@
 mod config;
 mod history;
 mod providers;
+mod render;
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::env;
 
@@ -132,7 +133,7 @@ fn main() {
     }
     if json_out {
         println!("{}", json!({"windows":windows,"errors":errors}));
-    } else {
+    } else if alert {
         for w in &windows {
             let when = w
                 .reset
@@ -152,11 +153,19 @@ fn main() {
                 w.provider, w.name, w.used, when, pace, runway
             );
         }
+    } else {
+        render::quick(&windows, Utc::now().timestamp());
         for e in &errors {
             eprintln!(
-                "{}: {}",
-                e["provider"].as_str().unwrap_or("?"),
-                e["error"].as_str().unwrap_or("unknown")
+                "{}",
+                render::paint(
+                    &format!(
+                        "{}: {}",
+                        e["provider"].as_str().unwrap_or("?"),
+                        e["error"].as_str().unwrap_or("unknown")
+                    ),
+                    "2"
+                )
             );
         }
     }
