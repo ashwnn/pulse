@@ -1,3 +1,4 @@
+mod config;
 mod history;
 mod providers;
 
@@ -14,10 +15,34 @@ const PROVIDERS: [&str; 6] = [
     "devin",
 ];
 
+fn selected_providers(provider: Option<&str>, configured: &[String]) -> Vec<&'static str> {
+    let mut selected = Vec::new();
+    for name in configured {
+        if let Some(&provider) = PROVIDERS.iter().find(|p| **p == name) {
+            if !selected.contains(&provider) {
+                selected.push(provider);
+            }
+        } else {
+            eprintln!("unknown configured provider: {name}");
+        }
+    }
+    if let Some(provider) = provider {
+        PROVIDERS
+            .iter()
+            .copied()
+            .filter(|p| provider == "all" || *p == provider)
+            .collect()
+    } else if configured.is_empty() {
+        PROVIDERS.to_vec()
+    } else {
+        selected
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|x| x == "--help" || x == "-h") {
-        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse record [provider] [--json]\n\nProviders: claude, codex, opencode, grok, antigravity, devin, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nrecord quietly samples providers.");
+        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse record [provider] [--json]\npulse config [provider] [--json]\n\nProviders: claude, codex, opencode, grok, antigravity, devin, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nrecord quietly samples providers.");
         return;
     }
     if args.iter().any(|x| x == "--version" || x == "-V") {
@@ -25,16 +50,16 @@ fn main() {
         return;
     }
     let mut command = "quick";
-    let mut provider = "all";
+    let mut provider = None;
     let mut threshold = 80.0;
     let mut alert = false;
     let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "record" if command == "quick" => command = &args[i],
+            "record" | "config" if command == "quick" => command = &args[i],
             "claude" | "codex" | "opencode" | "grok" | "antigravity" | "devin" | "all" => {
-                provider = &args[i]
+                provider = Some(args[i].as_str())
             }
             "--alert" => alert = true,
             "--json" => json_out = true,
@@ -56,15 +81,20 @@ fn main() {
         }
         i += 1;
     }
+    if command == "config" {
+        if let Err(e) = config::show(json_out) {
+            eprintln!("cannot open Pulse config: {e}");
+            std::process::exit(1);
+        }
+        let _ = config::load();
+        return;
+    }
     if command != "quick" && alert {
         eprintln!("--alert is only available on the quick view");
         std::process::exit(2);
     }
-    let selected: Vec<_> = PROVIDERS
-        .iter()
-        .copied()
-        .filter(|p| provider == "all" || *p == provider)
-        .collect();
+    let config = config::load();
+    let selected = selected_providers(provider, &config.providers);
     let mut windows = Vec::new();
     let mut errors = Vec::new();
     let mut succeeded = 0;
@@ -132,5 +162,24 @@ fn main() {
     }
     if !alert && succeeded == 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn configured_providers_and_explicit_overrides() {
+        let configured = vec![
+            "codex".into(),
+            "unknown".into(),
+            "claude".into(),
+            "codex".into(),
+        ];
+        assert_eq!(selected_providers(None, &configured), ["codex", "claude"]);
+        assert_eq!(selected_providers(Some("grok"), &configured), ["grok"]);
+        assert_eq!(selected_providers(Some("all"), &configured), PROVIDERS);
+        assert_eq!(selected_providers(None, &[]), PROVIDERS);
+        assert!(selected_providers(None, &["unknown".into()]).is_empty());
     }
 }
