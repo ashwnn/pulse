@@ -14,11 +14,17 @@ pulse --help
 ## Use
 
 ```sh
-pulse                     # all available providers
+pulse                     # graphical glance at all providers
 pulse grok                # one provider
-pulse codex --json        # machine-readable output
+pulse more                # history, value and forecasts (default 30 days)
+pulse report claude --period 4w --json
+pulse record              # quiet sampler for cron or Task Scheduler
+pulse config              # create/show pricing configuration
+pulse codex --json        # machine-readable current usage
 pulse --alert --threshold 90
 ```
+
+Provider filters and `--json` work with each command. `more` accepts periods from 1 to 365 days (`7d`, `4w`). Value and forecasts are estimates based on sampled quota percentages, not token costs.
 
 The default alert threshold is 80% used. Alert mode prints only matching windows and exits successfully if a provider is unavailable. Normal mode reports errors and exits successfully if at least one provider returned a window.
 
@@ -26,19 +32,52 @@ Burn is the change in quota used, in percentage points per hour, between two rea
 
 ## Credentials
 
-Pulse reads the following credentials and does not refresh or modify them. Antigravity authentication is handled by the `agy` CLI:
+Pulse reads the following credentials and does not refresh or modify them. Expired tokens are reported; open the relevant client to refresh them. Antigravity authentication is handled by the `agy` CLI:
 
 - Claude: `CLAUDE_CODE_OAUTH_TOKEN`, or `$CLAUDE_CONFIG_DIR/.credentials.json` (default `~/.claude/.credentials.json`).
 - Codex: `PULSE_CODEX_TOKEN`, or `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`).
 - OpenCode Go: `PULSE_OPENCODE_TOKEN`, `OPENCODE_API_KEY`, or the `opencode-go` (then `opencode`) entry in `${XDG_DATA_HOME:-~/.local/share}/opencode/auth.json`. Use a key for a workspace with a Go subscription. Other OpenCode providers are not currently supported.
 - Grok Build: `PULSE_GROK_TOKEN`, or the xAI OAuth entry in `$GROK_HOME/auth.json` (default `~/.grok/auth.json`). Pulse reads the shared credit usage percentage from the Grok Build billing endpoint. It does not infer a quota from per-product usage or API keys.
 
-- Antigravity: install and sign into the `agy` CLI. Pulse runs `agy --print /usage --output-format json` with automatic updates disabled. The CLI account may differ from the IDE account, and a signed-out CLI may open a login prompt. Pulse does not cache Antigravity readings or calculate their burn rate because the response does not identify the account.
-- Devin CLI: `${XDG_DATA_HOME:-~/.local/share}/devin/credentials.toml`, created by Devin login. Pulse sends the stored key to the HTTPS API server specified in that file, or `server.codeium.com` if omitted. It reads daily and weekly account quota, not per-model free-tier limits.
+- Antigravity: install and sign into the `agy` CLI. Pulse runs `agy --print /usage --output-format json` with automatic updates disabled. The CLI account may differ from the IDE account, and a signed-out CLI may open a login prompt. History uses an unverified `agy-cli` identity; readings are always fetched live, without burn rates.
+- Devin CLI: `${XDG_DATA_HOME:-~/.local/share}/devin/credentials.toml`, created by Devin login. On Windows, if `XDG_DATA_HOME` is unset and the local-share file is absent, Pulse also checks `%APPDATA%\devin\credentials.toml`. Pulse sends the stored key to the HTTPS API server specified in that file, or `server.codeium.com` if omitted. It reads daily and weekly account quota, not per-model free-tier limits.
 
 Claude installations using a system keychain require the environment variable. If a token expires, sign in again through the relevant client. The Devin and Grok billing endpoints and the Antigravity CLI JSON format are not stable public interfaces and may change. API-key billing is not represented by these subscription windows.
 
-Pulse stores quota snapshots and a SHA-256 credential fingerprint in `${XDG_CACHE_HOME:-~/.cache}/pulse`. The cache contains no token. Alert checks reuse a snapshot for up to two minutes, unless its reset has passed. Normal CLI checks fetch a fresh reading. Delete the cache directory to clear history.
+## Pricing
+
+Run `pulse config`, then edit `$PULSE_CONFIG` or `${XDG_CONFIG_HOME:-~/.config}/pulse/config.toml`:
+
+```toml
+currency = "CAD"
+providers = ["claude", "codex", "opencode", "antigravity"]
+[subscriptions.claude]
+plan = "Max 5x"
+monthly = 140.0
+```
+
+Prices are monthly in the selected currency; no exchange-rate conversion is performed. CAD is the default.
+The optional, nonempty `providers` list selects the default providers for every command; an explicit provider (or `all`) overrides it.
+
+## History
+
+Pulse stores quota snapshots, history and a SHA-256 credential fingerprint in `${XDG_CACHE_HOME:-~/.cache}/pulse`; history is `history.jsonl`. The cache contains no token. Changed windows are recorded at most once a minute; unchanged readings are recorded every 30 minutes. Harness hooks feed history automatically when they fetch fresh readings. Alert checks reuse a snapshot for up to two minutes, unless its reset has passed. Normal CLI checks fetch a fresh reading. Delete the cache directory to clear history.
+
+For better coverage, sample every 15 minutes:
+
+```sh
+*/15 * * * * /path/to/pulse record
+```
+
+Windows Task Scheduler (runs hidden while signed in):
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument "--headless `"$env:USERPROFILE\.cargo\bin\pulse.exe`" record"
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(15) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName PulseRecord -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+```
 
 ## Harness alerts
 
