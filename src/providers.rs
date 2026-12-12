@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -115,11 +115,31 @@ fn opencode_token(data: &Value) -> Option<String> {
     })
 }
 
+fn devin_path(
+    xdg: Option<&Path>,
+    local: &Path,
+    local_exists: bool,
+    appdata: Option<&Path>,
+) -> PathBuf {
+    if let Some(root) = xdg {
+        root.join("devin/credentials.toml")
+    } else if local_exists {
+        local.to_owned()
+    } else {
+        appdata
+            .map(|root| root.join("devin/credentials.toml"))
+            .unwrap_or_else(|| local.to_owned())
+    }
+}
+
 fn devin_credentials() -> Result<(String, String), String> {
-    let path = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local/share"))
-        .join("devin/credentials.toml");
+    let xdg = env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let local = home().join(".local/share/devin/credentials.toml");
+    #[cfg(windows)]
+    let appdata = env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let appdata: Option<PathBuf> = None;
+    let path = devin_path(xdg.as_deref(), &local, local.exists(), appdata.as_deref());
     let data = fs::read_to_string(path)
         .map_err(|_| "missing Devin CLI credentials; run devin auth login".to_string())?;
     let data: toml::Value = toml::from_str(&data).map_err(|_| "invalid Devin credentials.toml")?;
@@ -626,6 +646,22 @@ mod tests {
         assert_eq!(grok_token(&auth).as_deref(), Some("correct"));
         assert!(grok_token(&json!({"https://auth.x.ai::client":{"key":"expired","expires_at":"2020-01-01T00:00:00Z"}})).is_none());
         assert!(grok_token(&json!({"other":{"key":"unrelated"}})).is_none());
+    }
+    #[test]
+    fn selects_devin_credential_path() {
+        let local = Path::new("home/.local/share/devin/credentials.toml");
+        let xdg = Path::new("xdg");
+        let roaming = Path::new("roaming");
+        assert_eq!(
+            devin_path(Some(xdg), local, true, Some(roaming)),
+            xdg.join("devin/credentials.toml")
+        );
+        assert_eq!(devin_path(None, local, true, Some(roaming)), local);
+        assert_eq!(
+            devin_path(None, local, false, Some(roaming)),
+            roaming.join("devin/credentials.toml")
+        );
+        assert_eq!(devin_path(None, local, false, None), local);
     }
     #[test]
     fn rate_requires_same_window_and_time() {
