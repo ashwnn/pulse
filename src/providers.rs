@@ -1,4 +1,5 @@
-use chrono::{DateTime, Utc};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -79,29 +80,91 @@ fn credential(provider: &str) -> Result<String, String> {
         }
         "devin" => return devin_credentials().map(|(key, _)| key),
         "grok" => {
-            return env::var("PULSE_GROK_TOKEN")
+            if let Some(token) = env::var("PULSE_GROK_TOKEN")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    let path = env::var_os("GROK_HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| home().join(".grok"))
-                        .join("auth.json");
-                    let data = file_json(path)?;
-                    grok_token(&data)
-                })
-                .ok_or_else(|| {
-                    "missing Grok credentials (sign in with Grok Build or set PULSE_GROK_TOKEN)"
-                        .into()
-                });
+            {
+                return Ok(token);
+            }
+            let path = env::var_os("GROK_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home().join(".grok"))
+                .join("auth.json");
+            let token = match file_json(path) {
+                Some(data) => grok_token(&data, Utc::now().timestamp())?,
+                None => None,
+            };
+            return token.ok_or_else(|| {
+                "missing Grok credentials (sign in with Grok Build or set PULSE_GROK_TOKEN)".into()
+            });
         }
         _ => return Err("unknown provider".into()),
     };
-    env::var(var)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| file_json(path).and_then(|v| v.pointer(pointer)?.as_str().map(str::to_owned)))
-        .ok_or_else(|| format!("missing credentials (set {var})"))
+    if let Some(token) = env::var(var).ok().filter(|s| !s.trim().is_empty()) {
+        return Ok(token);
+    }
+    let data = file_json(path);
+    let token = match data.as_ref() {
+        Some(data) => file_token(provider, pointer, data, Utc::now().timestamp_millis())?,
+        None => None,
+    };
+    token.ok_or_else(|| format!("missing credentials (set {var})"))
+}
+
+fn expiry_message(expires: i64, action: &str) -> String {
+    let time = DateTime::from_timestamp(expires, 0)
+        .map(|t| {
+            t.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S %Z")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("{expires} (Unix time)"));
+    format!("token expired {time}; {action}")
+}
+
+fn jwt_exp(token: &str) -> Option<i64> {
+    let mut parts = token.split('.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    parts.next()?;
+    if header.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    let payload = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<Value>(&payload)
+        .ok()?
+        .get("exp")?
+        .as_i64()
+}
+
+fn file_token(
+    provider: &str,
+    pointer: &str,
+    data: &Value,
+    now_ms: i64,
+) -> Result<Option<String>, String> {
+    let Some(token) = data.pointer(pointer).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if provider == "claude" {
+        if let Some(expires) = data
+            .pointer("/claudeAiOauth/expiresAt")
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+        {
+            if expires <= now_ms {
+                return Err(expiry_message(
+                    expires.div_euclid(1000),
+                    "open Claude Code to refresh it (or set CLAUDE_CODE_OAUTH_TOKEN)",
+                ));
+            }
+        }
+    } else if provider == "codex" {
+        if let Some(expires) = jwt_exp(token).filter(|expires| *expires <= now_ms.div_euclid(1000))
+        {
+            return Err(expiry_message(expires, "open Codex to refresh it"));
+        }
+    }
+    Ok(Some(token.to_owned()))
 }
 fn opencode_token(data: &Value) -> Option<String> {
     ["opencode-go", "opencode"].iter().find_map(|name| {
@@ -167,24 +230,54 @@ fn devin_credentials() -> Result<(String, String), String> {
     Ok((key, server.trim_end_matches('/').to_string()))
 }
 
-fn grok_token(data: &Value) -> Option<String> {
+fn grok_token(data: &Value, now: i64) -> Result<Option<String>, String> {
     // Accept only the official issuer; don't send unrelated stored credentials.
-    data.as_object()?.iter().find_map(|(key, entry)| {
+    let Some(entries) = data.as_object() else {
+        return Ok(None);
+    };
+    let mut expired = None;
+    let mut unexpired_official = false;
+    for (key, entry) in entries {
         let official = entry["oidc_issuer"].as_str() == Some("https://auth.x.ai")
             || key.starts_with("https://auth.x.ai::");
         if !official {
-            return None;
+            continue;
         }
-        if let Some(expires) = reset(&entry["expires_at"]) {
-            if expires <= Utc::now().timestamp() {
-                return None;
+        let token = entry["key"].as_str().filter(|s| !s.trim().is_empty());
+        if let Some(expires) = reset(&entry["expires_at"]).filter(|expires| *expires <= now) {
+            if token.is_some() {
+                expired = Some(expired.map_or(expires, |old: i64| old.max(expires)));
             }
+            continue;
         }
-        entry["key"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    })
+        unexpired_official = true;
+        if let Some(token) = token {
+            return Ok(Some(token.to_owned()));
+        }
+    }
+    if !unexpired_official {
+        if let Some(expires) = expired {
+            return Err(expiry_message(expires, "open Grok Build to refresh it"));
+        }
+    }
+    Ok(None)
+}
+fn http_error(provider: &str, status: u16) -> String {
+    match status {
+        401 | 403 => {
+            let client = match provider {
+                "claude" => "Claude Code",
+                "codex" => "Codex",
+                "opencode" => "OpenCode (`opencode auth login`, choose OpenCode Go)",
+                "grok" => "Grok Build",
+                "devin" => "Devin (`devin auth login`)",
+                _ => provider,
+            };
+            format!("credentials rejected (HTTP {status}); sign in again in {client}")
+        }
+        429 => "rate limited (HTTP 429); try again in a few minutes".into(),
+        _ => format!("HTTP {status}"),
+    }
 }
 fn endpoint(p: &str) -> &'static str {
     match p {
@@ -209,7 +302,7 @@ fn fetch(p: &str, token: &str) -> Result<Value, String> {
             .json(&json!({"metadata":{"apiKey":key,"ideName":"devin","ideVersion":version,"extensionVersion":version,"locale":"en"}}))
             .send().map_err(|_| "request failed".to_string())?;
         if !res.status().is_success() {
-            return Err(format!("HTTP {}", res.status().as_u16()));
+            return Err(http_error(p, res.status().as_u16()));
         }
         return res.json().map_err(|_| "invalid provider response".into());
     }
@@ -246,7 +339,7 @@ fn fetch(p: &str, token: &str) -> Result<Value, String> {
     }
     let res = req.send().map_err(|_| "request failed".to_string())?;
     if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status().as_u16()));
+        return Err(http_error(p, res.status().as_u16()));
     }
     res.json()
         .map_err(|_| "invalid provider response".to_string())
@@ -643,9 +736,17 @@ mod tests {
     #[test]
     fn selects_only_official_unexpired_grok_credentials() {
         let auth = json!({"unrelated":{"oidc_issuer":"https://example.com","key":"wrong"},"https://auth.x.ai::client":{"key":"correct","expires_at":"2099-01-01T00:00:00Z"}});
-        assert_eq!(grok_token(&auth).as_deref(), Some("correct"));
-        assert!(grok_token(&json!({"https://auth.x.ai::client":{"key":"expired","expires_at":"2020-01-01T00:00:00Z"}})).is_none());
-        assert!(grok_token(&json!({"other":{"key":"unrelated"}})).is_none());
+        let now = Utc::now().timestamp();
+        assert_eq!(grok_token(&auth, now).unwrap().as_deref(), Some("correct"));
+        let expired = json!({"https://auth.x.ai::client":{"key":"expired","expires_at":"2020-01-01T00:00:00Z"}});
+        assert!(grok_token(&expired, now)
+            .unwrap_err()
+            .contains("open Grok Build to refresh it"));
+        assert!(grok_token(&json!({"other":{"key":"unrelated"}}), now)
+            .unwrap()
+            .is_none());
+        let mixed = json!({"https://auth.x.ai::old":{"key":"expired","expires_at":"2020-01-01T00:00:00Z"},"https://auth.x.ai::new":{"key":"new","expires_at":"2099-01-01T00:00:00Z"}});
+        assert_eq!(grok_token(&mixed, now).unwrap().as_deref(), Some("new"));
     }
     #[test]
     fn selects_devin_credential_path() {
@@ -662,6 +763,67 @@ mod tests {
             roaming.join("devin/credentials.toml")
         );
         assert_eq!(devin_path(None, local, false, None), local);
+    }
+    #[test]
+    fn detects_file_token_expiry_without_decoding_other_tokens() {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"exp":1700000000}"#);
+        let token = format!("{header}.{payload}.");
+        assert_eq!(jwt_exp(&token), Some(1700000000));
+        assert_eq!(jwt_exp("not-a-jwt"), None);
+        assert_eq!(jwt_exp("x.not-base64!.y"), None);
+        let codex = json!({"tokens":{"access_token":token}});
+        let pointer = "/tokens/access_token";
+        assert!(file_token("codex", pointer, &codex, 1700000000000)
+            .unwrap_err()
+            .contains("open Codex to refresh it"));
+        assert!(file_token("codex", pointer, &codex, 1699999999000)
+            .unwrap()
+            .is_some());
+        let opaque = json!({"tokens":{"access_token":"opaque"}});
+        assert_eq!(
+            file_token("codex", pointer, &opaque, 1700000000000)
+                .unwrap()
+                .as_deref(),
+            Some("opaque")
+        );
+        let claude =
+            json!({"claudeAiOauth":{"accessToken":"example","expiresAt":1700000000000_i64}});
+        let pointer = "/claudeAiOauth/accessToken";
+        let error = file_token("claude", pointer, &claude, 1700000000000).unwrap_err();
+        assert!(error.starts_with("token expired "));
+        assert!(
+            error.ends_with("; open Claude Code to refresh it (or set CLAUDE_CODE_OAUTH_TOKEN)")
+        );
+        assert!(file_token("claude", pointer, &claude, 1699999999999)
+            .unwrap()
+            .is_some());
+        let malformed_expiry =
+            json!({"claudeAiOauth":{"accessToken":"example","expiresAt":"2099-01-01T00:00:00Z"}});
+        assert!(
+            file_token("claude", pointer, &malformed_expiry, 1700000000000)
+                .unwrap()
+                .is_some()
+        );
+    }
+    #[test]
+    fn explains_http_failures() {
+        assert_eq!(
+            http_error("claude", 401),
+            "credentials rejected (HTTP 401); sign in again in Claude Code"
+        );
+        assert_eq!(
+            http_error("codex", 403),
+            "credentials rejected (HTTP 403); sign in again in Codex"
+        );
+        assert!(http_error("opencode", 401).contains("opencode auth login"));
+        assert!(http_error("grok", 403).contains("Grok Build"));
+        assert!(http_error("devin", 401).contains("devin auth login"));
+        assert_eq!(
+            http_error("claude", 429),
+            "rate limited (HTTP 429); try again in a few minutes"
+        );
+        assert_eq!(http_error("claude", 500), "HTTP 500");
     }
     #[test]
     fn rate_requires_same_window_and_time() {
