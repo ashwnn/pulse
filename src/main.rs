@@ -2,6 +2,7 @@ mod config;
 mod history;
 mod providers;
 mod render;
+mod report;
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -40,10 +41,22 @@ fn selected_providers(provider: Option<&str>, configured: &[String]) -> Vec<&'st
     }
 }
 
+fn period(input: &str) -> Option<i64> {
+    let unit = input.chars().last()?;
+    let number = input.strip_suffix(unit)?;
+    let n = number.parse::<i64>().ok()?;
+    let days = match unit {
+        'd' => n,
+        'w' => n.checked_mul(7)?,
+        _ => return None,
+    };
+    (1..=365).contains(&days).then_some(days)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|x| x == "--help" || x == "-h") {
-        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse record [provider] [--json]\npulse config [provider] [--json]\n\nProviders: claude, codex, opencode, grok, antigravity, devin, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nrecord quietly samples providers.");
+        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse more|report [provider] [--period Nd|Nw] [--json]\npulse record [provider] [--json]\npulse config [provider] [--json]\n\nProviders: claude, codex, opencode, grok, antigravity, devin, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nmore reports history and subscription value; record quietly samples providers.");
         return;
     }
     if args.iter().any(|x| x == "--version" || x == "-V") {
@@ -55,10 +68,11 @@ fn main() {
     let mut threshold = 80.0;
     let mut alert = false;
     let mut json_out = false;
+    let mut days = 30;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "record" | "config" if command == "quick" => command = &args[i],
+            "more" | "report" | "record" | "config" if command == "quick" => command = &args[i],
             "claude" | "codex" | "opencode" | "grok" | "antigravity" | "devin" | "all" => {
                 provider = Some(args[i].as_str())
             }
@@ -74,6 +88,13 @@ fn main() {
                         eprintln!("threshold must be 0 to 100");
                         std::process::exit(2)
                     });
+            }
+            "--period" if command == "more" || command == "report" => {
+                i += 1;
+                days = args.get(i).and_then(|s| period(s)).unwrap_or_else(|| {
+                    eprintln!("period must be 1 to 365 days (e.g. 30d or 4w)");
+                    std::process::exit(2)
+                });
             }
             _ => {
                 eprintln!("unknown argument: {}", args[i]);
@@ -107,6 +128,26 @@ fn main() {
             }
             Err(e) => errors.push(json!({"provider":p,"error":e})),
         }
+    }
+    if command == "more" || command == "report" {
+        let now = Utc::now().timestamp();
+        let mut samples = match history::load(now, days, provider.unwrap_or("all")) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read Pulse history: {e}");
+                std::process::exit(1);
+            }
+        };
+        samples.retain(|s| selected.contains(&s.provider.as_str()));
+        if samples.is_empty() && !json_out {
+            println!(
+                "No history yet. History builds as pulse, harness hooks, or pulse record run."
+            );
+            return;
+        }
+        let analysis = history::analyze(&samples, now, days, &windows);
+        report::show(analysis, now, days, &config, &selected, errors, json_out);
+        return;
     }
     if alert {
         windows.retain(|w| w.used >= threshold);
@@ -177,6 +218,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn periods() {
+        assert_eq!(period("7d"), Some(7));
+        assert_eq!(period("4w"), Some(28));
+        for s in ["0d", "400d", "junk", "", "☃"] {
+            assert_eq!(period(s), None);
+        }
+    }
     #[test]
     fn configured_providers_and_explicit_overrides() {
         let configured = vec![

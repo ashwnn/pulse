@@ -19,6 +19,13 @@ pub(crate) fn paint(text: &str, code: &str) -> String {
         text.into()
     }
 }
+pub(crate) fn width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(100)
+}
 pub(crate) fn pad(text: &str, width: usize) -> String {
     format!(
         "{text}{}",
@@ -59,6 +66,15 @@ pub(crate) fn sparkline(values: &[f64]) -> String {
         })
         .collect()
 }
+pub(crate) fn heat(value: f64, max: f64) -> String {
+    let index = if max <= 0.0 || value <= 0.0 {
+        0
+    } else {
+        (value / max * 5.0).ceil().clamp(1.0, 5.0) as usize
+    };
+    let glyph = [" ", "·", "░", "▒", "▓", "█"][index];
+    paint(glyph, &format!("38;5;{}", [238, 24, 30, 36, 42, 46][index]))
+}
 pub(crate) fn duration(secs: i64) -> String {
     let minutes = secs.max(0) / 60;
     let days = minutes / 1440;
@@ -72,6 +88,15 @@ pub(crate) fn duration(secs: i64) -> String {
         format!("{mins}m")
     }
 }
+pub(crate) fn money(amount: f64, currency: &str) -> String {
+    let amount = amount + 0.0;
+    match currency {
+        "CAD" => format!("CA${amount:.2}"),
+        "USD" => format!("US${amount:.2}"),
+        _ => format!("{amount:.2} {currency}"),
+    }
+}
+
 pub(crate) fn quick(windows: &[Window], now: i64) {
     let mut last = "";
     let name_width = windows
@@ -148,5 +173,9 @@ mod tests {
         assert_eq!(duration(7800), "2h 10m");
         assert_eq!(duration(356400), "4d 3h");
         assert_eq!(duration(2700), "45m");
+        assert_eq!(money(140., "CAD"), "CA$140.00");
+        assert_eq!(money(2., "USD"), "US$2.00");
+        assert_eq!(money(2., "EUR"), "2.00 EUR");
+        assert_eq!(money(-0.0, "CAD"), "CA$0.00");
     }
 }
