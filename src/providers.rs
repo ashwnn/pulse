@@ -18,14 +18,18 @@ pub(crate) struct Window {
     pub(crate) reset: Option<i64>,
     pub(crate) rate_per_hour: Option<f64>,
     pub(crate) runway_hours: Option<f64>,
+    #[serde(skip)]
+    pub(crate) identity: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     time: i64,
     identity: String,
     windows: Vec<Window>,
+    #[serde(default)]
+    logged: i64,
 }
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -34,7 +38,7 @@ fn home() -> PathBuf {
 fn file_json(p: PathBuf) -> Option<Value> {
     serde_json::from_slice(&fs::read(p).ok()?).ok()
 }
-pub(crate) fn credential(provider: &str) -> Result<String, String> {
+fn credential(provider: &str) -> Result<String, String> {
     let (var, path, pointer) = match provider {
         "claude" => (
             "CLAUDE_CODE_OAUTH_TOKEN",
@@ -270,6 +274,7 @@ fn parse(p: &str, v: &Value) -> Vec<Window> {
                 reset: reset_at,
                 rate_per_hour: None,
                 runway_hours: None,
+                identity: None,
             })
         })
         .collect();
@@ -308,6 +313,7 @@ fn parse(p: &str, v: &Value) -> Vec<Window> {
                                 .filter(|r| *r > 0),
                             rate_per_hour: None,
                             runway_hours: None,
+                            identity: None,
                         })
                     })
             })
@@ -332,6 +338,7 @@ fn parse(p: &str, v: &Value) -> Vec<Window> {
                     reset: reset(&period["end"]).or_else(|| reset(&config["billingPeriodEnd"])),
                     rate_per_hour: None,
                     runway_hours: None,
+                    identity: None,
                 }]
             })
             .unwrap_or_default();
@@ -371,11 +378,12 @@ fn parse(p: &str, v: &Value) -> Vec<Window> {
                 reset: reset(&w[*at]),
                 rate_per_hour: None,
                 runway_hours: None,
+                identity: None,
             })
         })
         .collect()
 }
-fn cache_path(p: &str) -> PathBuf {
+pub(crate) fn cache_path(p: &str) -> PathBuf {
     env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".cache"))
@@ -403,7 +411,7 @@ fn calc_rate(now: i64, old: &Snapshot, current: &mut [Window]) {
         }
     }
 }
-pub(crate) fn antigravity() -> Result<Vec<Window>, String> {
+fn antigravity() -> Result<Vec<Window>, String> {
     let mut child = Command::new("agy")
         .args(["--print", "/usage", "--output-format", "json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -440,9 +448,30 @@ pub(crate) fn antigravity() -> Result<Vec<Window>, String> {
     }
     Ok(windows)
 }
-pub(crate) fn snapshot(p: &str, token: &str, cached: bool) -> Result<Vec<Window>, String> {
+fn should_log(previous: Option<&Snapshot>, windows: &[Window], now: i64) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    now - previous.logged >= 1800
+        || previous.windows.len() != windows.len()
+        || windows.iter().any(|w| {
+            !previous
+                .windows
+                .iter()
+                .any(|old| old.name == w.name && old.used == w.used && old.reset == w.reset)
+        })
+}
+
+pub(crate) fn snapshot(p: &str, cached: bool) -> Result<Vec<Window>, String> {
     let now = Utc::now().timestamp();
-    let identity = if p == "devin" {
+    let token = if p == "antigravity" {
+        String::new()
+    } else {
+        credential(p)?
+    };
+    let identity = if p == "antigravity" {
+        "agy-cli".into()
+    } else if p == "devin" {
         let (_, server) = devin_credentials()?;
         format!(
             "{:x}",
@@ -456,29 +485,49 @@ pub(crate) fn snapshot(p: &str, token: &str, cached: bool) -> Result<Vec<Window>
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(|s: &Snapshot| s.identity == identity && s.time <= now);
-    if cached {
+    if cached && p != "antigravity" {
         if let Some(s) = &previous {
-            if now - s.time < 120 && s.windows.iter().all(|w| w.reset.map_or(true, |r| r > now)) {
-                return Ok(s.windows.clone());
+            if now - s.time < 120 && s.windows.iter().all(|w| w.reset.is_none_or(|r| r > now)) {
+                let mut windows = s.windows.clone();
+                for window in &mut windows {
+                    window.identity = Some(identity.clone());
+                }
+                return Ok(windows);
             }
         }
     }
-    let mut windows = parse(p, &fetch(p, token)?);
+    let mut windows = if p == "antigravity" {
+        antigravity()?
+    } else {
+        parse(p, &fetch(p, &token)?)
+    };
     if windows.is_empty() {
         return Err("no quota windows in response".into());
     }
-    if let Some(prev) = &previous {
-        calc_rate(now, prev, &mut windows);
+    if p != "antigravity" {
+        if let Some(prev) = &previous {
+            calc_rate(now, prev, &mut windows);
+        }
+    }
+    for window in &mut windows {
+        window.identity = Some(identity.clone());
     }
     // Do not overwrite a useful baseline during rapid polling.
-    if previous.as_ref().map_or(true, |s| now - s.time >= 60) {
+    if previous.as_ref().is_none_or(|s| now - s.time >= 60) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+        }
+        let mut logged = previous.as_ref().map_or(0, |s| s.logged);
+        if should_log(previous.as_ref(), &windows, now)
+            && crate::history::append(p, &identity, now, &windows).is_ok()
+        {
+            logged = now;
         }
         if let Ok(data) = serde_json::to_vec(&Snapshot {
             time: now,
             identity,
             windows: windows.clone(),
+            logged,
         }) {
             #[cfg(unix)]
             {
@@ -590,6 +639,7 @@ mod tests {
             time: 1000,
             identity: String::new(),
             windows: old,
+            logged: 1000,
         };
         calc_rate(4600, &s, &mut w);
         assert_eq!(w[0].rate_per_hour, Some(10.0));
@@ -605,5 +655,30 @@ mod tests {
     #[test]
     fn rejects_invalid_percentages() {
         assert!(parse("claude", &json!({"five_hour":{"utilization":101}})).is_empty());
+    }
+    #[test]
+    fn history_dedupe() {
+        let w = parse("claude", &json!({"five_hour":{"utilization":42}}));
+        let s = Snapshot {
+            time: 100,
+            identity: "x".into(),
+            windows: w.clone(),
+            logged: 100,
+        };
+        assert!(should_log(None, &w, 200));
+        assert!(!should_log(Some(&s), &w, 1899));
+        assert!(should_log(Some(&s), &w, 1900));
+        let mut changed = w.clone();
+        changed[0].used += 1.0;
+        assert!(should_log(Some(&s), &changed, 200));
+    }
+    #[test]
+    fn internal_identity_is_not_in_json() {
+        let mut w = parse("claude", &json!({"five_hour":{"utilization":42}}));
+        w[0].identity = Some("fingerprint".into());
+        assert!(serde_json::to_value(&w[0])
+            .unwrap()
+            .get("identity")
+            .is_none());
     }
 }

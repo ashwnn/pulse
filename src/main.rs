@@ -1,20 +1,30 @@
+mod history;
 mod providers;
 
 use chrono::DateTime;
-use providers::{antigravity, credential, snapshot};
 use serde_json::json;
 use std::env;
+
+const PROVIDERS: [&str; 6] = [
+    "claude",
+    "codex",
+    "opencode",
+    "grok",
+    "antigravity",
+    "devin",
+];
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|x| x == "--help" || x == "-h") {
-        println!("pulse [claude|codex|opencode|grok|antigravity|devin|all] [--json] [--alert] [--threshold 80]\n\nShows subscription quota, observed burn rate, and estimated runway.\n--alert prints only windows at or above the threshold and fails open.");
+        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse record [provider] [--json]\n\nProviders: claude, codex, opencode, grok, antigravity, devin, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nrecord quietly samples providers.");
         return;
     }
     if args.iter().any(|x| x == "--version" || x == "-V") {
         println!("pulse {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    let mut command = "quick";
     let mut provider = "all";
     let mut threshold = 80.0;
     let mut alert = false;
@@ -22,6 +32,7 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "record" if command == "quick" => command = &args[i],
             "claude" | "codex" | "opencode" | "grok" | "antigravity" | "devin" | "all" => {
                 provider = &args[i]
             }
@@ -45,27 +56,20 @@ fn main() {
         }
         i += 1;
     }
-    let providers: Vec<&str> = if provider == "all" {
-        vec![
-            "claude",
-            "codex",
-            "opencode",
-            "grok",
-            "antigravity",
-            "devin",
-        ]
-    } else {
-        vec![provider]
-    };
+    if command != "quick" && alert {
+        eprintln!("--alert is only available on the quick view");
+        std::process::exit(2);
+    }
+    let selected: Vec<_> = PROVIDERS
+        .iter()
+        .copied()
+        .filter(|p| provider == "all" || *p == provider)
+        .collect();
     let mut windows = Vec::new();
     let mut errors = Vec::new();
     let mut succeeded = 0;
-    for p in providers {
-        match if p == "antigravity" {
-            antigravity()
-        } else {
-            credential(p).and_then(|t| snapshot(p, &t, alert))
-        } {
+    for &p in &selected {
+        match providers::snapshot(p, alert) {
             Ok(mut ws) => {
                 succeeded += 1;
                 windows.append(&mut ws);
@@ -76,6 +80,22 @@ fn main() {
     if alert {
         windows.retain(|w| w.used >= threshold);
         errors.clear();
+    }
+    if command == "record" {
+        if json_out {
+            println!("{}", json!({"windows":windows,"errors":errors}));
+        }
+        for e in &errors {
+            eprintln!(
+                "{}: {}",
+                e["provider"].as_str().unwrap_or("?"),
+                e["error"].as_str().unwrap_or("unknown")
+            );
+        }
+        if succeeded == 0 {
+            std::process::exit(1);
+        }
+        return;
     }
     if alert && !json_out && !windows.is_empty() {
         println!("Pulse quota warning: usage is approaching a limit. Account for the remaining quota when planning work.");
