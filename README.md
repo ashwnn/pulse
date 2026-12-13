@@ -2,6 +2,10 @@
 
 Check your coding subscription quotas from the terminal. Pulse shows usage, reset times, observed burn rates, and estimated runway for Claude, Codex, OpenCode Go, Grok Build, Google Antigravity CLI, and Devin CLI.
 
+![pulse quick view showing quota bars, resets and burn rates for each provider](docs/pulse.png)
+
+*Data shown is illustrative.*
+
 ## Install
 
 You need Rust and Cargo. Install the CLI first, and make sure Cargo's bin directory is on your PATH:
@@ -25,6 +29,8 @@ pulse --alert --threshold 90
 ```
 
 Provider filters and `--json` work with each command. `more` accepts periods from 1 to 365 days (`7d`, `4w`). Value and forecasts are estimates based on sampled quota percentages, not token costs.
+
+The quick view ranks providers by soonest reset, separates them with a line, and colours the rank red within 6 hours and yellow within 24 hours.
 
 The default alert threshold is 80% used. Alert mode prints only matching windows and exits successfully if a provider is unavailable. Normal mode reports errors and exits successfully if at least one provider returned a window.
 
@@ -112,6 +118,10 @@ For OpenCode's current plugin API, clone the repository and add the absolute pat
 ```
 
 Restart the OpenCode service. The plugin adds alerts to model context. It requires the OpenCode version with the `@opencode/plugin` API.
+
+## Adding a provider
+
+Implement `Provider` in `src/providers/<id>.rs` (`id`, `name`, `sign_in`, `session`, `fetch`, and optionally `verified`), then add it to the registry generating `ALL` in `src/providers/mod.rs`. Use the shared helpers in `src/providers/common.rs`, add parser tests with a sample response, and document credentials in the Credentials section.
 
 ## License
 
