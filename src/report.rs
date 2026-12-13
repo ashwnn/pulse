@@ -1,4 +1,4 @@
-use crate::{config::Config, history::Analysis, render};
+use crate::{config::Config, history::Analysis, providers, render};
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Weekday};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -259,8 +259,8 @@ pub(crate) fn show(
                 .map(|n| render::money(n, &report.currency))
                 .unwrap_or_else(|| "—".into());
             vec![
-                if row.provider == "antigravity" {
-                    "antigravity*".into()
+                if providers::find(&row.provider).is_some_and(|p| !p.verified()) {
+                    format!("{}*", row.provider)
                 } else {
                     row.provider.clone()
                 },
@@ -511,15 +511,17 @@ pub(crate) fn show(
             )
         );
     }
-    if report
-        .analysis
-        .coverage
-        .iter()
-        .any(|c| c.provider == "antigravity")
-    {
+    for p in providers::ALL.iter().filter(|p| {
+        !p.verified()
+            && report
+                .analysis
+                .coverage
+                .iter()
+                .any(|c| c.provider == p.id())
+    }) {
         println!(
             "{}",
-            render::paint("* Antigravity: account unverified", "2")
+            render::paint(&format!("* {}: account unverified", p.name()), "2")
         );
     }
     println!("{}", render::paint("Peaks are lower bounds between samples; schedule `pulse record` (cron / Task Scheduler) for better coverage.", "2"));

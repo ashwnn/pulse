@@ -1,4 +1,4 @@
-use crate::providers::{cache_path, Window};
+use crate::providers::{self, cache_path, Window};
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -459,7 +459,7 @@ pub(crate) fn analyze(samples: &[Sample], now: i64, days: i64, live: &[Window]) 
             week += chrono::Duration::days(7);
         }
         for (key, cs) in series.iter().filter(|(k, _)| &k.0 == provider) {
-            if provider == "antigravity" {
+            if providers::find(provider).is_some_and(|p| !p.verified()) {
                 continue;
             }
             if let Some(c) = cs.last().filter(|c| !c.completed) {

@@ -8,19 +8,10 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use std::env;
 
-const PROVIDERS: [&str; 6] = [
-    "claude",
-    "codex",
-    "opencode",
-    "grok",
-    "antigravity",
-    "devin",
-];
-
 fn selected_providers(provider: Option<&str>, configured: &[String]) -> Vec<&'static str> {
     let mut selected = Vec::new();
     for name in configured {
-        if let Some(&provider) = PROVIDERS.iter().find(|p| **p == name) {
+        if let Some(provider) = providers::find(name).map(|p| p.id()) {
             if !selected.contains(&provider) {
                 selected.push(provider);
             }
@@ -29,13 +20,13 @@ fn selected_providers(provider: Option<&str>, configured: &[String]) -> Vec<&'st
         }
     }
     if let Some(provider) = provider {
-        PROVIDERS
+        providers::ALL
             .iter()
-            .copied()
+            .map(|p| p.id())
             .filter(|p| provider == "all" || *p == provider)
             .collect()
     } else if configured.is_empty() {
-        PROVIDERS.to_vec()
+        providers::ALL.iter().map(|p| p.id()).collect()
     } else {
         selected
     }
@@ -56,7 +47,12 @@ fn period(input: &str) -> Option<i64> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|x| x == "--help" || x == "-h") {
-        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse more|report [provider] [--period Nd|Nw] [--json]\npulse record [provider] [--json]\npulse config [provider] [--json]\n\nProviders: claude, codex, opencode, grok, antigravity, devin, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nmore reports history and subscription value; record quietly samples providers.");
+        let providers = providers::ALL
+            .iter()
+            .map(|p| p.id())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("pulse [provider] [--json] [--alert] [--threshold N]\npulse more|report [provider] [--period Nd|Nw] [--json]\npulse record [provider] [--json]\npulse config [provider] [--json]\n\nProviders: {providers}, all\n--alert prints only windows at or above the threshold (default 80) and fails open.\nmore reports history and subscription value; record quietly samples providers.");
         return;
     }
     if args.iter().any(|x| x == "--version" || x == "-V") {
@@ -73,9 +69,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "more" | "report" | "record" | "config" if command == "quick" => command = &args[i],
-            "claude" | "codex" | "opencode" | "grok" | "antigravity" | "devin" | "all" => {
-                provider = Some(args[i].as_str())
-            }
+            s if s == "all" || providers::find(s).is_some() => provider = Some(args[i].as_str()),
             "--alert" => alert = true,
             "--json" => json_out = true,
             "--threshold" => {
@@ -121,7 +115,10 @@ fn main() {
     let mut errors = Vec::new();
     let mut succeeded = 0;
     for &p in &selected {
-        match providers::snapshot(p, alert) {
+        match providers::snapshot(
+            providers::find(p).expect("selected provider is registered"),
+            alert,
+        ) {
             Ok(mut ws) => {
                 succeeded += 1;
                 windows.append(&mut ws);
@@ -236,8 +233,9 @@ mod tests {
         ];
         assert_eq!(selected_providers(None, &configured), ["codex", "claude"]);
         assert_eq!(selected_providers(Some("grok"), &configured), ["grok"]);
-        assert_eq!(selected_providers(Some("all"), &configured), PROVIDERS);
-        assert_eq!(selected_providers(None, &[]), PROVIDERS);
+        let ids: Vec<_> = providers::ALL.iter().map(|p| p.id()).collect();
+        assert_eq!(selected_providers(Some("all"), &configured), ids);
+        assert_eq!(selected_providers(None, &[]), ids);
         assert!(selected_providers(None, &["unknown".into()]).is_empty());
     }
 }
