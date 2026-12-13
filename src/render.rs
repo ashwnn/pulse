@@ -1,4 +1,4 @@
-use crate::providers::Window;
+use crate::providers::{self, Window};
 use std::io::IsTerminal;
 
 pub(crate) fn color_enabled() -> bool {
@@ -97,63 +97,134 @@ pub(crate) fn money(amount: f64, currency: &str) -> String {
     }
 }
 
+fn ranked(windows: &[Window]) -> Vec<Vec<&Window>> {
+    let mut groups: Vec<Vec<&Window>> = Vec::new();
+    for w in windows {
+        if let Some(group) = groups.iter_mut().find(|g| g[0].provider == w.provider) {
+            group.push(w);
+        } else {
+            groups.push(vec![w]);
+        }
+    }
+    for group in &mut groups {
+        group.sort_by_key(|w| (w.reset.is_none(), w.reset));
+    }
+    groups.sort_by_key(|g| (g[0].reset.is_none(), g[0].reset));
+    groups
+}
+
+fn reset_color(soonest: Option<i64>, now: i64) -> Option<&'static str> {
+    let secs = soonest?.saturating_sub(now);
+    if secs < 6 * 3600 {
+        Some("31")
+    } else if secs < 24 * 3600 {
+        Some("33")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn quick(windows: &[Window], now: i64) {
-    let mut last = "";
+    let groups = ranked(windows);
+    let provider_width = groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| format!("#{} {}", i + 1, group[0].provider).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(12);
     let name_width = windows
         .iter()
         .map(|w| w.name.chars().count())
         .max()
         .unwrap_or(0)
         .min(32);
-    for w in windows {
-        let provider = if last == w.provider { "" } else { &w.provider };
-        last = &w.provider;
-        let reset = w
-            .reset
-            .map(|r| format!("resets in {}", duration(r - now)))
-            .unwrap_or_else(|| "reset unknown".into());
-        let burn = if w.provider == "antigravity" {
-            "—".into()
-        } else {
-            w.rate_per_hour
-                .map(|r| format!("+{r:.1}/h"))
-                .unwrap_or_else(|| "collecting".into())
-        };
-        let runway = w
-            .runway_hours
-            .map(|h| {
-                let secs = (h * 3600.0) as i64;
-                if w.reset.is_some_and(|r| now.saturating_add(secs) < r) {
-                    format!(
-                        "limit in {} {}",
-                        duration(secs),
-                        paint("before reset", "31")
-                    )
-                } else {
-                    "ok until reset".into()
-                }
-            })
-            .unwrap_or_default();
-        let name = if w.name.chars().count() > name_width {
-            format!(
-                "{}…",
-                w.name
-                    .chars()
-                    .take(name_width.saturating_sub(1))
-                    .collect::<String>()
-            )
-        } else {
-            w.name.clone()
-        };
-        println!(
-            "{} {} {} {:5.1}%  {} {} {runway}",
-            pad(provider, 12),
-            pad(&name, name_width),
-            bar(w.used, 20),
-            w.used,
-            pad(&reset, 20),
-            pad(&burn, 10),
-        );
+    let mut rows = Vec::new();
+    let mut longest = 0;
+    for (i, group) in groups.iter().enumerate() {
+        let mut group_rows = Vec::new();
+        for (j, w) in group.iter().enumerate() {
+            let label = if j == 0 {
+                format!("#{} {}", i + 1, w.provider)
+            } else {
+                String::new()
+            };
+            let colored_label = if j == 0 {
+                reset_color(group[0].reset, now)
+                    .map(|code| paint(&label, code))
+                    .unwrap_or_else(|| label.clone())
+            } else {
+                String::new()
+            };
+            let provider = format!(
+                "{}{}",
+                colored_label,
+                " ".repeat(provider_width.saturating_sub(label.chars().count()))
+            );
+            let reset = w
+                .reset
+                .map(|r| format!("resets in {}", duration(r - now)))
+                .unwrap_or_else(|| "reset unknown".into());
+            let burn = if providers::find(&w.provider).is_some_and(|p| !p.verified()) {
+                "—".into()
+            } else {
+                w.rate_per_hour
+                    .map(|r| format!("+{r:.1}/h"))
+                    .unwrap_or_else(|| "collecting".into())
+            };
+            let runway = w
+                .runway_hours
+                .map(|h| {
+                    let secs = (h * 3600.0) as i64;
+                    if w.reset.is_some_and(|r| now.saturating_add(secs) < r) {
+                        format!("limit in {} before reset", duration(secs))
+                    } else {
+                        "ok until reset".into()
+                    }
+                })
+                .unwrap_or_default();
+            let name = if w.name.chars().count() > name_width {
+                format!(
+                    "{}…",
+                    w.name
+                        .chars()
+                        .take(name_width.saturating_sub(1))
+                        .collect::<String>()
+                )
+            } else {
+                w.name.clone()
+            };
+            let plain = format!(
+                "{} {} {} {:5.1}%  {} {} {runway}",
+                pad(&label, provider_width),
+                pad(&name, name_width),
+                bar_text(w.used, 20),
+                w.used,
+                pad(&reset, 20),
+                pad(&burn, 10),
+            );
+            longest = longest.max(plain.chars().count());
+            let runway = runway.replace("before reset", &paint("before reset", "31"));
+            group_rows.push(format!(
+                "{} {} {} {:5.1}%  {} {} {runway}",
+                provider,
+                pad(&name, name_width),
+                bar(w.used, 20),
+                w.used,
+                pad(&reset, 20),
+                pad(&burn, 10),
+            ));
+        }
+        rows.push(group_rows);
+    }
+    let separator = paint(&"─".repeat(longest.min(width())), "2");
+    for (i, group) in rows.iter().enumerate() {
+        if i > 0 {
+            println!("{separator}");
+        }
+        for row in group {
+            println!("{row}");
+        }
     }
     println!("{}", paint("pulse more · history, value, heatmaps", "2"));
 }
@@ -161,6 +232,64 @@ pub(crate) fn quick(windows: &[Window], now: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranks_groups_and_windows_stably_by_reset() {
+        let rows = [
+            ("beta", "unknown", None),
+            ("alpha", "late", Some(20)),
+            ("unknown-one", "first", None),
+            ("beta", "first", Some(10)),
+            ("gamma", "first", Some(10)),
+            ("alpha", "first", Some(10)),
+            ("alpha", "second", Some(10)),
+            ("unknown-two", "only", None),
+            ("unknown-one", "second", None),
+            ("beta", "maximum", Some(i64::MAX)),
+        ];
+        let windows: Vec<_> = rows
+            .into_iter()
+            .map(|(provider, name, reset)| Window {
+                provider: provider.into(),
+                name: name.into(),
+                used: 0.0,
+                reset,
+                rate_per_hour: None,
+                runway_hours: None,
+                identity: None,
+            })
+            .collect();
+        let groups = ranked(&windows);
+        let names: Vec<Vec<(&str, &str)>> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|w| (w.provider.as_str(), w.name.as_str()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                vec![("beta", "first"), ("beta", "maximum"), ("beta", "unknown")],
+                vec![("alpha", "first"), ("alpha", "second"), ("alpha", "late")],
+                vec![("gamma", "first")],
+                vec![("unknown-one", "first"), ("unknown-one", "second")],
+                vec![("unknown-two", "only")],
+            ]
+        );
+        assert!(ranked(&[]).is_empty());
+    }
+    #[test]
+    fn reset_color_boundaries() {
+        let now = 100_000;
+        assert_eq!(reset_color(Some(now + 6 * 3600 - 1), now), Some("31"));
+        assert_eq!(reset_color(Some(now + 6 * 3600), now), Some("33"));
+        assert_eq!(reset_color(Some(now + 24 * 3600 - 1), now), Some("33"));
+        assert_eq!(reset_color(Some(now + 24 * 3600), now), None);
+        assert_eq!(reset_color(None, now), None);
+        assert_eq!(reset_color(Some(now - 1), now), Some("31"));
+    }
     #[test]
     fn rendering() {
         assert_eq!(pad("é█", 4), "é█  ");
